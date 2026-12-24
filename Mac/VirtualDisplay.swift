@@ -31,6 +31,9 @@ final class VirtualDisplay {
     /// display is then running some other mode, so the owner should resize
     /// it to a 1x size that capture and the stream agree on (#292).
     var onModeRefused: ((VirtualCanvasSize) -> Void)?
+    /// Called on the main thread, every tick while it lasts, when a display
+    /// that is not ours came online on this display's unit number (#533).
+    var onUnitTaken: ((CGDirectDisplayID) -> Void)?
 
     var displayID: CGDirectDisplayID { display.displayID }
 
@@ -70,7 +73,7 @@ final class VirtualDisplay {
         descriptor.productID = productID   // base 0x4F53 "OS"; moves with the
                                            // serial when an identity is
                                            // abandoned (see MacSender)
-        descriptor.vendorID = 0x5043       // "PC"
+        descriptor.vendorID = DisplayUnits.ourVendor
         descriptor.serialNum = serialNum
         descriptor.terminationHandler = { _, _ in
             Log.info("virtual display terminated by the system")
@@ -108,6 +111,9 @@ final class VirtualDisplay {
                         self.ensureNotMirrored()
                         if self.selectTargetMode(recover: settled) { settled = true }
                         self.manageOrigin()
+                        if let other = DisplayUnits.foreignHolder(of: self.displayID, in: DisplayUnits.online()) {
+                            self.onUnitTaken?(other)
+                        }
                     }
                 }
                 try? await Task.sleep(for: .milliseconds(settled ? 2000 : 200))
@@ -374,6 +380,47 @@ final class VirtualDisplay {
 /// never renumbered once assigned, so the only way back to unique numbers is
 /// to recreate the displays in order.
 enum DisplayUnits {
+    static let ourVendor: UInt32 = 0x5043   // "PC"
+
+    struct Numbered: Equatable {
+        let id: CGDirectDisplayID
+        let unit: UInt32
+        let vendor: UInt32
+    }
+
+    static func online() -> [Numbered] {
+        var count: UInt32 = 0
+        CGGetOnlineDisplayList(0, nil, &count)
+        var list = [CGDirectDisplayID](repeating: 0, count: Int(count))
+        CGGetOnlineDisplayList(count, &list, &count)
+        return list.prefix(Int(count)).map {
+            Numbered(id: $0, unit: CGDisplayUnitNumber($0), vendor: CGDisplayVendorNumber($0))
+        }
+    }
+
+    /// A display that is not ours on the same unit number as `id`. Ours
+    /// (siblings mid-renumber, spacers) share numbers briefly on purpose and
+    /// are sorted out where they are created.
+    static func foreignHolder(of id: CGDirectDisplayID, in displays: [Numbered]) -> CGDirectDisplayID? {
+        guard let unit = displays.first(where: { $0.id == id })?.unit, unit != UInt32.max else { return nil }
+        return displays.first { $0.id != id && $0.unit == unit && $0.vendor != ourVendor }?.id
+    }
+
+    /// Bounds how often a session gives up its display for a new number, so
+    /// a clash that keeps coming back cannot blink the screen forever.
+    struct MoveLimit {
+        static let moves = 3
+        static let window: TimeInterval = 60
+        private var recent: [Date] = []
+
+        mutating func allow(now: Date = Date()) -> Bool {
+            recent.removeAll { now.timeIntervalSince($0) >= Self.window }
+            guard recent.count < Self.moves else { return false }
+            recent.append(now)
+            return true
+        }
+    }
+
     /// The other display already holding `id`'s unit number, once `id` is
     /// online (its unit reads as `UInt32.max` for a moment after creation).
     static func clash(for id: CGDirectDisplayID) async -> (unit: UInt32, other: CGDirectDisplayID)? {

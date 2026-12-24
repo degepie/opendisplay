@@ -797,6 +797,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                                 self.modeRefused(refused, info: info)
                             }
                         }
+                        created.onUnitTaken = { [weak self] other in
+                            Task { @MainActor in await self?.leaveTakenUnit(to: other) }
+                        }
                     }
                     break
                 }
@@ -1293,6 +1296,27 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             Log.info("rebuild after renumbering failed (\(error)) — falling back to capture recovery")
             scheduleCaptureRecovery()
         }
+    }
+
+    @MainActor private static var leavingTakenUnit = false
+    @MainActor private var unitMoves = DisplayUnits.MoveLimit()
+
+    /// A display that is not ours (an iPad joining by Sidecar) came online on
+    /// this display's unit number, which happens whenever an earlier display
+    /// left a gap. It cannot be renumbered, so this display is rebuilt on a
+    /// free number. One session at a time: the others then see fresh numbers.
+    @MainActor
+    private func leaveTakenUnit(to other: CGDirectDisplayID) async {
+        guard !Self.leavingTakenUnit, !stopped, let id = virtualDisplay?.displayID,
+              DisplayUnits.foreignHolder(of: id, in: DisplayUnits.online()) == other,
+              unitMoves.allow() else { return }
+        Self.leavingTakenUnit = true
+        defer { Self.leavingTakenUnit = false }
+        Log.info("display \(other), which is not ours, took unit \(CGDisplayUnitNumber(id)) of virtual display \(id) "
+            + "— rebuilding ours on a free one (#533)")
+        guard let released = await releaseDisplayForRenumbering() else { return }
+        await DisplayUnits.waitUntilOffline([released])
+        await rebuildDisplayAfterRenumbering()
     }
 
     /// The virtual display takes a moment to show up in shareable content.
