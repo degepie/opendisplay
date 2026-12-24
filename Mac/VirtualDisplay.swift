@@ -25,6 +25,10 @@ final class VirtualDisplay {
 
     private var originRestore: OriginRestore
     private let onOriginChange: ((CGPoint, CGSize) -> Void)?
+    /// Where this display belongs: the restored spot, then the user's drags.
+    private var savedOrigin: CGPoint?
+    /// The other displays and the main one, as of the last origin check.
+    private var surroundings: (others: Set<CGDirectDisplayID>, main: CGDirectDisplayID)?
     /// Called once on the main thread when macOS keeps refusing a 2x target
     /// (or keeps dropping it from the mode list), with the refused size. The
     /// display is then running some other mode, so the owner should resize
@@ -57,6 +61,7 @@ final class VirtualDisplay {
                                        Self.reservedPixelsPerAxis)
         maxPixelsPerAxis = (maximumPixelsPerAxis + 1) & ~1
         self.originRestore = OriginRestore(target: restoreOrigin)
+        self.savedOrigin = restoreOrigin
         self.onOriginChange = onOriginChange
 
         let descriptor = CGVirtualDisplayDescriptor()
@@ -155,6 +160,8 @@ final class VirtualDisplay {
         // A new mode gets a fresh chance: refusals belonged to the old size.
         hidpiRefusals = 0
         hidpiRetryAfter = .distantPast
+        // The spot for the new size; one kept for the old size no longer fits.
+        savedOrigin = origin
 
         guard let origin else {
             Log.info("virtual display \(display.displayID) resized to \(pointsWide)x\(pointsHigh)pt @\(scale)x")
@@ -295,6 +302,14 @@ final class VirtualDisplay {
     private func manageOrigin() {
         let id = display.displayID
         let origin = CGDisplayBounds(id).origin
+        // Read after the origin: a display that leaves in between is then seen
+        // now, before the move it causes, and never one tick too late.
+        let others = Set(DisplayUnits.online()).subtracting([id])
+        let main = CGMainDisplayID()
+        if let before = surroundings, before.others != others {
+            originRestore.displaysChanged(origin: origin, saved: savedOrigin, sameMain: before.main == main)
+        }
+        surroundings = (others, main)
         switch originRestore.tick(origin: origin) {
         case .none:
             break
@@ -309,6 +324,7 @@ final class VirtualDisplay {
                 + "(\(Int(target.x)),\(Int(target.y))), settled "
                 + "(\(Int(settled.x)),\(Int(settled.y))) (result \(err.rawValue))")
         case .report(let moved):
+            savedOrigin = moved
             onOriginChange?(moved, CGSize(width: pointsWide, height: pointsHigh))
         }
     }
@@ -374,13 +390,17 @@ enum DisplayUnits {
             unit = CGDisplayUnitNumber(id)
         }
         guard unit != UInt32.max else { return nil }
+        guard let other = online().first(where: { $0 != id && CGDisplayUnitNumber($0) == unit })
+        else { return nil }
+        return (unit, other)
+    }
+
+    static func online() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &count)
         var list = [CGDirectDisplayID](repeating: 0, count: Int(count))
         CGGetOnlineDisplayList(count, &list, &count)
-        guard let other = list.prefix(Int(count)).first(where: { $0 != id && CGDisplayUnitNumber($0) == unit })
-        else { return nil }
-        return (unit, other)
+        return Array(list.prefix(Int(count)))
     }
 
     /// Wait (up to 3 s) until released displays have left the online list,
