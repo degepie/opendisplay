@@ -6,6 +6,7 @@
 //! the window reaches it through a channel.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow};
@@ -17,7 +18,7 @@ use opendisplay_proto::control::{CursorImg, TouchPhase};
 use tokio::sync::mpsc::UnboundedSender;
 use tracing::{info, warn};
 
-use crate::input::{ScrollUnit, UserInput, VideoRect, scroll_to_video};
+use crate::input::{MotionFilter, ScrollUnit, UserInput, VideoRect, scroll_to_video};
 use crate::video::VideoOutput;
 use crate::video::gst_out::GstOutput;
 
@@ -309,12 +310,22 @@ fn attach_input(picture: &gtk::Picture, tx: UnboundedSender<UserInput>) {
     };
 
     let motion = gtk::EventControllerMotion::new();
+    let filter = Rc::new(RefCell::new(MotionFilter::default()));
     let t = touch.clone();
-    motion.connect_motion(move |_, x, y| t(TouchPhase::Moved, x, y));
+    let f = filter.clone();
+    motion.connect_motion(move |_, x, y| {
+        if f.borrow_mut().moved(x, y) {
+            t(TouchPhase::Moved, x, y);
+        }
+    });
     // Entering the window is a position too (and the only one GTK reports
     // when the pointer appears over it, e.g. a seat gaining a pointer).
     let t = touch.clone();
-    motion.connect_enter(move |_, x, y| t(TouchPhase::Moved, x, y));
+    motion.connect_enter(move |_, x, y| {
+        if filter.borrow_mut().moved(x, y) {
+            t(TouchPhase::Moved, x, y);
+        }
+    });
     picture.add_controller(motion);
 
     let click = gtk::GestureClick::new();

@@ -66,6 +66,22 @@ impl VideoRect {
     }
 }
 
+/// Drops pointer motion that goes nowhere. GTK repeats the pointer's position
+/// after every layout under it, and the window redraws with every frame: sent
+/// on, a pointer resting on the window would pull the sender's cursor back to
+/// its own spot 60 times a second.
+#[derive(Debug, Default)]
+pub struct MotionFilter {
+    last: Option<(f64, f64)>,
+}
+
+impl MotionFilter {
+    /// Whether the pointer really moved to this window point.
+    pub fn moved(&mut self, x: f64, y: f64) -> bool {
+        self.last.replace((x, y)) != Some((x, y))
+    }
+}
+
 /// How the toolkit measured a scroll.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ScrollUnit {
@@ -119,6 +135,17 @@ mod tests {
         assert_eq!(r.normalise(1024.0, 10.0), (1.0, 0.0));
         assert_eq!(r.point(0.5, 0.5), (512.0, 384.0));
         assert!(VideoRect::fit((0.0, 768.0), (1920.0, 1080.0)).is_none());
+    }
+
+    #[test]
+    fn a_resting_pointer_does_not_move() {
+        let mut f = MotionFilter::default();
+        assert!(f.moved(10.0, 20.0));
+        assert!(!f.moved(10.0, 20.0));
+        assert!(!f.moved(10.0, 20.0));
+        // Sub-pixel motion is motion, and so is coming back.
+        assert!(f.moved(10.25, 20.0));
+        assert!(f.moved(10.0, 20.0));
     }
 
     #[test]
