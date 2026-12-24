@@ -177,6 +177,16 @@ pub mod gst_out {
         frozen_rebuilds: u32,
     }
 
+    /// Put `sink` inside `glsinkbin` and have it present frames at once.
+    /// The bin forwards `sync` only to a sink it already has: a value from the
+    /// launch line is dropped, and the sink's own default (true) then holds
+    /// every frame for the pipeline's latency.
+    #[cfg(any(feature = "gtk", test))]
+    pub(super) fn attach_sink(bin: &gst::Element, sink: &gst::Element) {
+        bin.set_property("sink", sink);
+        bin.set_property("sync", false);
+    }
+
     fn launch_description(cfg: &VideoConfig) -> String {
         let sink = match cfg.sink {
             SinkKind::Wayland => {
@@ -335,10 +345,8 @@ pub mod gst_out {
                     .name("gtksink")
                     .build()
                     .context("gtk4paintablesink")?;
-                pipeline
-                    .by_name("glsink")
-                    .context("glsinkbin missing")?
-                    .set_property("sink", &sink);
+                let bin = pipeline.by_name("glsink").context("glsinkbin missing")?;
+                attach_sink(&bin, &sink);
                 paintable_sink = Some(sink);
             }
             let counter = rendered.clone();
@@ -715,8 +723,29 @@ pub mod gst_out {
 
 #[cfg(all(test, feature = "gstreamer"))]
 mod tests {
-    use super::gst_out::frozen_wait;
+    use super::gst_out::{attach_sink, frozen_wait};
+    use gstreamer as gst;
+    use gstreamer::prelude::*;
     use std::time::Duration;
+
+    #[test]
+    fn a_sink_inside_glsinkbin_does_not_wait_for_the_clock() {
+        gst::init().unwrap();
+        // glsinkbin ships with gst-plugins-base's GL plugin; skip without it.
+        let Ok(bin) = gst::ElementFactory::make("glsinkbin")
+            .property("sync", false)
+            .build()
+        else {
+            eprintln!("glsinkbin not installed, skipping");
+            return;
+        };
+        let sink = gst::ElementFactory::make("fakesink")
+            .property("sync", true)
+            .build()
+            .unwrap();
+        attach_sink(&bin, &sink);
+        assert!(!sink.property::<bool>("sync"));
+    }
 
     #[test]
     fn frozen_wait_doubles_to_a_cap() {
