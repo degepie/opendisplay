@@ -27,6 +27,8 @@ final class VirtualDisplay {
     /// Where this display belongs: the restored spot, then the user's drags.
     private var savedOrigin: CGPoint?
     private let onOriginChange: ((CGPoint, CGSize) -> Void)?
+    /// The other displays online at the last origin check.
+    private var otherDisplays: Set<CGDirectDisplayID>?
     /// Called once on the main thread when macOS keeps refusing a 2x target
     /// (or keeps dropping it from the mode list), with the refused size. The
     /// display is then running some other mode, so the owner should resize
@@ -317,6 +319,11 @@ final class VirtualDisplay {
         if savedOrigin == nil, DisplayUnits.spacersUp > 0 { return }
         let id = display.displayID
         let origin = CGDisplayBounds(id).origin
+        // Read after the origin: a display that leaves in between is then seen
+        // now, before the move it causes, and never one tick too late.
+        let others = Set(DisplayUnits.online()).subtracting([id])
+        if let otherDisplays, otherDisplays != others { originRestore.displaysChanged() }
+        otherDisplays = others
         switch originRestore.tick(origin: origin) {
         case .none:
             break
@@ -450,13 +457,17 @@ enum DisplayUnits {
             unit = CGDisplayUnitNumber(id)
         }
         guard unit != UInt32.max else { return nil }
+        guard let other = online().first(where: { $0 != id && CGDisplayUnitNumber($0) == unit })
+        else { return nil }
+        return (unit, other)
+    }
+
+    static func online() -> [CGDirectDisplayID] {
         var count: UInt32 = 0
         CGGetOnlineDisplayList(0, nil, &count)
         var list = [CGDirectDisplayID](repeating: 0, count: Int(count))
         CGGetOnlineDisplayList(count, &list, &count)
-        guard let other = list.prefix(Int(count)).first(where: { $0 != id && CGDisplayUnitNumber($0) == unit })
-        else { return nil }
-        return (unit, other)
+        return Array(list.prefix(Int(count)))
     }
 
     /// Holds the only references to a round's spacers, so releasing them here

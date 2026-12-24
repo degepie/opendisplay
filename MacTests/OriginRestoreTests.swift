@@ -94,4 +94,73 @@ final class OriginRestoreTests: XCTestCase {
         restore.settled(at: resized)
         XCTAssertEqual(restore.tick(origin: resized, now: t0 + 40), .none)
     }
+
+    // MARK: - Another display joins or leaves
+
+    private let pushed = CGPoint(x: -5_120, y: 0)
+    private let dragged = CGPoint(x: -1_512, y: 32)
+
+    /// A Sidecar iPad left and macOS moved this display with it. That spot
+    /// used to be saved over the user's placement.
+    func testAMoveWithAnotherDisplayLeavingIsNotReported() {
+        var restore = settledRestore()
+
+        restore.displaysChanged()
+        XCTAssertEqual(restore.tick(origin: pushed, now: t0 + 20), .none)
+        XCTAssertEqual(restore.tick(origin: pushed, now: t0 + 40), .none)
+    }
+
+    /// The change can be seen a tick before the move it causes.
+    func testAMoveThatFollowsTheChangeLaterIsNotReported() {
+        var restore = settledRestore()
+
+        restore.displaysChanged()
+        XCTAssertEqual(restore.tick(origin: saved, now: t0 + 20), .none)
+        XCTAssertEqual(restore.tick(origin: pushed, now: t0 + 24), .none)
+        XCTAssertEqual(restore.tick(origin: pushed, now: t0 + 40), .none)
+    }
+
+    /// As in #390, but for this window: the tick after the first one stalled.
+    func testAMoveBehindAStalledTickIsNotReported() {
+        var restore = settledRestore()
+
+        restore.displaysChanged()
+        XCTAssertEqual(restore.tick(origin: saved, now: t0 + 20), .none)
+        XCTAssertEqual(restore.tick(origin: pushed, now: t0 + 35), .none)
+    }
+
+    func testADragAfterTheDisplaysSettledIsReported() {
+        var restore = settledRestore()
+
+        restore.displaysChanged()
+        XCTAssertEqual(restore.tick(origin: pushed, now: t0 + 20), .none)
+        XCTAssertEqual(restore.tick(origin: pushed, now: t0 + 26), .none)
+        XCTAssertEqual(restore.tick(origin: dragged, now: t0 + 28), .report(dragged))
+    }
+
+    /// A change during the restore window does not end the restore.
+    func testAChangeWhileRestoringKeepsRestoring() {
+        var restore = OriginRestore(target: saved)
+
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .apply(saved))
+        restore.settled(at: saved)
+        restore.displaysChanged()
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0 + 2), .apply(saved))
+    }
+
+    /// First contact: the device still gains a placement.
+    func testAChangeBeforeTheFirstOriginStillReportsIt() {
+        var restore = OriginRestore(target: nil)
+
+        restore.displaysChanged()
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .report(macDefault))
+    }
+
+    /// Restored to `saved`, with the window closed.
+    private func settledRestore() -> OriginRestore {
+        var restore = OriginRestore(target: saved)
+        _ = restore.tick(origin: saved, now: t0)
+        _ = restore.tick(origin: saved, now: t0 + 10)
+        return restore
+    }
 }

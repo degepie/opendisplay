@@ -14,6 +14,10 @@ import Foundation
 /// mode change) must not burn the window before it ever ran, or macOS's
 /// default spot is reported as a drag and overwrites the saved placement
 /// (#390).
+///
+/// macOS also moves displays when another one joins or leaves. For the same
+/// time after that, moves are observed but neither undone nor reported: its
+/// placement stands, and the saved one is kept for the next session.
 struct OriginRestore {
     enum Action: Equatable {
         case none
@@ -28,6 +32,10 @@ struct OriginRestore {
     private var target: CGPoint?
     private var deadline: Date?
     private var lastObserved: CGPoint?
+    /// Another display came or went: moves are macOS's until the deadline,
+    /// which starts with the first tick after it, like the restore window.
+    private var displaysSettling = false
+    private var settlingDeadline: Date?
 
     init(target: CGPoint?) {
         self.target = target
@@ -39,6 +47,12 @@ struct OriginRestore {
         target = origin
         deadline = nil
         lastObserved = origin
+    }
+
+    /// Another display joined or left.
+    mutating func displaysChanged() {
+        displaysSettling = true
+        settlingDeadline = nil
     }
 
     mutating func tick(origin: CGPoint, now: Date = Date()) -> Action {
@@ -61,6 +75,15 @@ struct OriginRestore {
                 lastObserved = origin
                 return .none
             }
+        }
+        if displaysSettling, lastObserved != nil {
+            let deadline = settlingDeadline ?? now.addingTimeInterval(Self.window)
+            settlingDeadline = deadline
+            // The tick that closes the window still adopts: it may be the
+            // first one after a stall.
+            displaysSettling = now < deadline
+            lastObserved = origin
+            return .none
         }
         // With no saved placement (first contact), the first origin is
         // reported so the device gains one.
