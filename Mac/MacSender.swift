@@ -1177,58 +1177,79 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
 
     /// Create a display with `make`, keeping unit numbers unique (#391).
     ///
-    /// macOS numbers displays by count, so a display rebuilt while a later
+    /// macOS numbers displays by count, so a display created while a later
     /// one survives lands on the survivor's number, and the two get crossed.
-    /// Renumber in creation order instead: release the new display and every
-    /// sibling display at or above the clashing number, recreate this one
-    /// first, then let the siblings rebuild after it. A sibling's rebuild
-    /// also replaces the display the clash damaged. This must hold the only
-    /// reference to the display: a rebuild reuses the serial, which fails
-    /// while the old object lives.
+    /// Who holds the number decides the way out:
+    /// - One of our own displays: release it and every later sibling, take
+    ///   the number, and let the siblings rebuild afterwards in their old
+    ///   order. That also replaces the display the clash damaged.
+    /// - Anything else (a Sidecar iPad, a real monitor): it cannot be
+    ///   renumbered, so a spacer display takes the number instead and this
+    ///   display gets the next one (#533). Spacers stay until the siblings
+    ///   are back, or a sibling would land on this display's number and the
+    ///   two would renumber each other forever.
+    ///
+    /// This must hold the only reference to the display: a rebuild reuses
+    /// the serial, which fails while the old object lives.
     @MainActor
     private func makeAvoidingUnitClash(_ make: @MainActor () -> VirtualDisplay?) async -> VirtualDisplay? {
         Self.live.add(self)
         var current: VirtualDisplay? = make()
-        guard let id = current?.displayID, let clash = await DisplayUnits.clash(for: id) else { return current }
-        let held = Self.live.allObjects
-            .filter { $0 !== self && !$0.stopped && $0.mode == .extend }
-            .compactMap { sender -> (sender: MacSender, unit: UInt32, display: CGDirectDisplayID)? in
-                guard let displayID = sender.virtualDisplay?.displayID else { return nil }
-                let unit = CGDisplayUnitNumber(displayID)
-                return unit != UInt32.max && unit >= clash.unit ? (sender, unit, displayID) : nil
-            }
-            .sorted { $0.unit < $1.unit }
-        // Only our own displays can be renumbered. A clash with anything
-        // else (a real monitor, a display a stopped session left behind
-        // while asleep) would re-clash on every rebuild and ping-pong.
-        guard held.contains(where: { $0.display == clash.other }) else {
-            Log.info("virtual display \(id) came up on unit \(clash.unit), already held by display "
-                + "\(clash.other), which no live session owns — leaving it (#391)")
-            return current
-        }
-        let siblings = held.map(\.sender)
-        Log.info("virtual display \(id) came up on unit \(clash.unit), already held by display \(clash.other) — "
-            + "renumbering \(siblings.count + 1) display(s) in creation order (#391)")
-        current = nil
-        var released = [id]
-        for sibling in siblings {
-            if let displayID = await sibling.releaseDisplayForRenumbering() { released.append(displayID) }
-        }
-        await DisplayUnits.waitUntilOffline(released)
+        var siblings: [MacSender] = []
+        var spacers: [VirtualDisplay] = []
         // The siblings are rebuilt whatever happens to this session from
         // here: one stopped mid-renumber must not strand them displayless.
         // One at a time, in their old order, each after this display is up.
         defer {
-            Task { @MainActor in
-                for sibling in siblings { await sibling.rebuildDisplayAfterRenumbering() }
+            if !siblings.isEmpty {
+                Task { @MainActor [siblings, spacers] in
+                    for sibling in siblings { await sibling.rebuildDisplayAfterRenumbering() }
+                    withExtendedLifetime(spacers) {}
+                }
             }
         }
-        guard !stopped else { return nil }
-        current = make()
+        // Every round frees or fills one number, so a handful is plenty; the
+        // bound only matters if displays keep changing underneath.
+        for _ in 0..<8 {
+            guard let id = current?.displayID, let clash = await DisplayUnits.clash(for: id) else { return current }
+            let held = liveSiblings(fromUnit: clash.unit)
+            current = nil
+            var released = [id]
+            if held.contains(where: { $0.display == clash.other }) {
+                Log.info("virtual display \(id) came up on unit \(clash.unit), already held by display \(clash.other) — "
+                    + "renumbering \(held.count + 1) display(s) in creation order (#391)")
+                for (sibling, _) in held {
+                    if let displayID = await sibling.releaseDisplayForRenumbering() { released.append(displayID) }
+                }
+                siblings = held.map(\.sender) + siblings
+                await DisplayUnits.waitUntilOffline(released)
+            } else {
+                Log.info("virtual display \(id) came up on unit \(clash.unit), already held by display "
+                    + "\(clash.other), which is not ours — filling the number with a spacer (#533)")
+                await DisplayUnits.waitUntilOffline(released)
+                if let spacer = await DisplayUnits.makeSpacer() { spacers.append(spacer) }
+            }
+            guard !stopped else { return nil }
+            current = make()
+        }
         if let id = current?.displayID, let clash = await DisplayUnits.clash(for: id) {
             Log.info("virtual display \(id) still shares unit \(clash.unit) with display \(clash.other) after renumbering")
         }
         return current
+    }
+
+    /// The other sessions' displays numbered `unit` or above, in unit order.
+    @MainActor
+    private func liveSiblings(fromUnit unit: UInt32) -> [(sender: MacSender, display: CGDirectDisplayID)] {
+        Self.live.allObjects
+            .filter { $0 !== self && !$0.stopped && $0.mode == .extend }
+            .compactMap { sender -> (sender: MacSender, unit: UInt32, display: CGDirectDisplayID)? in
+                guard let displayID = sender.virtualDisplay?.displayID else { return nil }
+                let held = CGDisplayUnitNumber(displayID)
+                return held != UInt32.max && held >= unit ? (sender, held, displayID) : nil
+            }
+            .sorted { $0.unit < $1.unit }
+            .map { ($0.sender, $0.display) }
     }
 
     /// Release this session's display so a sibling can renumber (#391).

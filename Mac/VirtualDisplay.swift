@@ -383,6 +383,25 @@ enum DisplayUnits {
         return (unit, other)
     }
 
+    @MainActor private static var spacersMade: UInt32 = 0
+
+    /// A small empty display that uses up the next unit number, for when a
+    /// display we cannot recreate holds it. Returns once it is numbered.
+    /// Releasing it leaves the numbers given out meanwhile untouched.
+    @MainActor
+    static func makeSpacer() async -> VirtualDisplay? {
+        spacersMade &+= 1
+        guard let spacer = VirtualDisplay(name: "OpenDisplay (temporary)", pointsWide: 640, pointsHigh: 480, scale: 1,
+                                          descriptorMaxPixelsPerAxis: 640,
+                                          sizeInMillimeters: CGSize(width: 160, height: 120),
+                                          serialNum: spacersMade, productID: 0x5350)   // "SP"
+        else { return nil }
+        for _ in 0..<40 where CGDisplayUnitNumber(spacer.displayID) == UInt32.max {
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        return spacer
+    }
+
     /// Wait (up to 3 s) until released displays have left the online list,
     /// so a recreated display is numbered without them.
     static func waitUntilOffline(_ ids: [CGDirectDisplayID]) async {
