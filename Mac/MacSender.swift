@@ -1200,11 +1200,19 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         // The siblings are rebuilt whatever happens to this session from
         // here: one stopped mid-renumber must not strand them displayless.
         // One at a time, in their old order, each after this display is up.
+        // A spacer also pushes the displays placed while it was up aside, so
+        // they go back to their saved spots once it is gone.
         defer {
-            if !siblings.isEmpty {
-                Task { @MainActor [siblings, spacers] in
+            if !siblings.isEmpty || !spacers.isEmpty {
+                Task { @MainActor [siblings, spacers, weak placed = current] in
+                    var spacers = spacers
                     for sibling in siblings { await sibling.rebuildDisplayAfterRenumbering() }
-                    withExtendedLifetime(spacers) {}
+                    guard !spacers.isEmpty else { return }
+                    let spacerIDs = spacers.map(\.displayID)
+                    spacers.removeAll()
+                    await DisplayUnits.waitUntilOffline(spacerIDs)
+                    placed?.reassertSavedOrigin()
+                    for sibling in siblings { sibling.virtualDisplay?.reassertSavedOrigin() }
                 }
             }
         }

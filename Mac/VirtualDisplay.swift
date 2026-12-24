@@ -24,6 +24,7 @@ final class VirtualDisplay {
     var pixelsHigh: Int { pointsHigh * scale }
 
     private var originRestore: OriginRestore
+    private let savedOrigin: CGPoint?
     private let onOriginChange: ((CGPoint, CGSize) -> Void)?
     /// Called once on the main thread when macOS keeps refusing a 2x target
     /// (or keeps dropping it from the mode list), with the refused size. The
@@ -57,6 +58,7 @@ final class VirtualDisplay {
                                        Self.reservedPixelsPerAxis)
         maxPixelsPerAxis = (maximumPixelsPerAxis + 1) & ~1
         self.originRestore = OriginRestore(target: restoreOrigin)
+        self.savedOrigin = restoreOrigin
         self.onOriginChange = onOriginChange
 
         let descriptor = CGVirtualDisplayDescriptor()
@@ -288,6 +290,13 @@ final class VirtualDisplay {
     private var hidpiRetryAfter = Date.distantPast
     private static let hidpiRefusalsBeforeBackoff = 5
     private static let hidpiRetryInterval: TimeInterval = 30
+
+    /// Move back to the spot this display was created for, after a temporary
+    /// neighbour made WindowServer place it elsewhere.
+    @MainActor
+    func reassertSavedOrigin() {
+        if let savedOrigin { originRestore.rearm(at: savedOrigin) }
+    }
 
     /// Arrangement restore + observation (#116): enforce the caller's
     /// device-keyed origin while macOS may still restore its own stale record
