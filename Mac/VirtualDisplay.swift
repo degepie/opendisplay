@@ -74,7 +74,7 @@ final class VirtualDisplay {
         descriptor.productID = productID   // base 0x4F53 "OS"; moves with the
                                            // serial when an identity is
                                            // abandoned (see MacSender)
-        descriptor.vendorID = DisplayUnits.ourVendor
+        descriptor.vendorID = 0x5043       // "PC"
         descriptor.serialNum = serialNum
         descriptor.terminationHandler = { _, _ in
             Log.info("virtual display terminated by the system")
@@ -112,7 +112,7 @@ final class VirtualDisplay {
                         self.ensureNotMirrored()
                         if self.selectTargetMode(recover: settled) { settled = true }
                         self.manageOrigin()
-                        if let other = DisplayUnits.foreignHolder(of: self.displayID, in: DisplayUnits.online()) {
+                        if let other = DisplayUnits.sidecarHolder(of: self.displayID, in: DisplayUnits.online()) {
                             self.onUnitTaken?(other)
                         }
                     }
@@ -164,6 +164,8 @@ final class VirtualDisplay {
         // A new mode gets a fresh chance: refusals belonged to the old size.
         hidpiRefusals = 0
         hidpiRetryAfter = .distantPast
+        // The spot for the new size; one kept for the old size no longer fits.
+        savedOrigin = origin
 
         guard let origin else {
             Log.info("virtual display \(display.displayID) resized to \(pointsWide)x\(pointsHigh)pt @\(scale)x")
@@ -310,6 +312,9 @@ final class VirtualDisplay {
     /// for this identity, then report user drags. Policy in `OriginRestore`.
     @MainActor
     private func manageOrigin() {
+        // A new device's first spot is saved once: not while a spacer has
+        // pushed it aside.
+        if savedOrigin == nil, DisplayUnits.spacersUp > 0 { return }
         let id = display.displayID
         let origin = CGDisplayBounds(id).origin
         switch originRestore.tick(origin: origin) {
@@ -385,7 +390,10 @@ final class VirtualDisplay {
 /// never renumbered once assigned, so the only way back to unique numbers is
 /// to recreate the displays in order.
 enum DisplayUnits {
-    static let ourVendor: UInt32 = 0x5043   // "PC"
+    /// What macOS reports for a Sidecar display ("aapl"). Only these are
+    /// stepped around: whether a real monitor's number is ever reused, and
+    /// does harm, is not known, so a clash with one is logged and left alone.
+    static let sidecarVendor: UInt32 = 0x6161_706C
 
     struct Numbered: Equatable {
         let id: CGDirectDisplayID
@@ -403,33 +411,32 @@ enum DisplayUnits {
         }
     }
 
-    /// A display that is not ours on the same unit number as `id`. Ours
-    /// (siblings mid-renumber, spacers) share numbers briefly on purpose and
-    /// are sorted out where they are created.
-    static func foreignHolder(of id: CGDirectDisplayID, in displays: [Numbered]) -> CGDirectDisplayID? {
+    /// A Sidecar display on the same unit number as `id`.
+    static func sidecarHolder(of id: CGDirectDisplayID, in displays: [Numbered]) -> CGDirectDisplayID? {
         guard let unit = displays.first(where: { $0.id == id })?.unit, unit != UInt32.max else { return nil }
-        return displays.first { $0.id != id && $0.unit == unit && $0.vendor != ourVendor }?.id
+        return displays.first { $0.id != id && $0.unit == unit && $0.vendor == sidecarVendor }?.id
     }
 
     /// Whether the number macOS would give the next display, one more than
-    /// the count online, belongs to a display that is not ours. Only a
+    /// the count online, belongs to a Sidecar display. Only a
     /// shortcut: what a display really got is still checked afterwards.
-    static func nextUnitIsForeign(in displays: [Numbered]) -> Bool {
+    static func nextUnitIsSidecars(in displays: [Numbered]) -> Bool {
         let next = UInt32(displays.count) + 1
-        return displays.contains { $0.unit == next && $0.vendor != ourVendor }
+        return displays.contains { $0.unit == next && $0.vendor == sidecarVendor }
     }
 
-    /// Bounds how often a session gives up its display for a new number, so
-    /// a clash that keeps coming back cannot blink the screen forever.
-    struct MoveLimit {
-        static let moves = 3
-        static let window: TimeInterval = 60
-        private var recent: [Date] = []
+    /// Bounds how often a session gives up its display to the same Sidecar
+    /// display: a clash that a rebuild does not clear is then left alone, as
+    /// it was before, instead of blinking the screen forever.
+    struct MoveAttempts {
+        static let most = 2
+        private var made: [CGDirectDisplayID: Int] = [:]
 
-        mutating func allow(now: Date = Date()) -> Bool {
-            recent.removeAll { now.timeIntervalSince($0) >= Self.window }
-            guard recent.count < Self.moves else { return false }
-            recent.append(now)
+        /// `online`: a display that left and came back starts afresh.
+        mutating func allow(for other: CGDirectDisplayID, online: [CGDirectDisplayID]) -> Bool {
+            made = made.filter { online.contains($0.key) }
+            guard made[other, default: 0] < Self.most else { return false }
+            made[other, default: 0] += 1
             return true
         }
     }
@@ -458,41 +465,44 @@ enum DisplayUnits {
     final class Spacers {
         var displays: [VirtualDisplay] = []
 
-        /// Use up the coming numbers that displays which are not ours hold,
-        /// so the next display need not be created just to find out.
-        func fillForeignNumbers() async {
+        /// Use up the coming numbers that Sidecar displays hold, so the next
+        /// display need not be created just to find out: each one created and
+        /// thrown away reconfigures the desktop, which visibly stutters.
+        func skipSidecarNumbers() async {
             for _ in 0..<8 {
-                guard DisplayUnits.nextUnitIsForeign(in: DisplayUnits.online()),
-                      let spacer = await DisplayUnits.makeSpacer() else { return }
-                displays.append(spacer)
+                guard DisplayUnits.nextUnitIsSidecars(in: DisplayUnits.online()), await add() else { return }
             }
         }
 
-        /// False when there were none.
-        func release() async -> Bool {
-            guard !displays.isEmpty else { return false }
+        /// False when macOS refused the display.
+        func add() async -> Bool {
+            guard let spacer = await DisplayUnits.makeSpacer(serial: UInt32(displays.count) + 1) else { return false }
+            displays.append(spacer)
+            return true
+        }
+
+        func release() async {
             let ids = displays.map(\.displayID)
             displays.removeAll()
             await DisplayUnits.waitUntilOffline(ids)
             spacersUp -= ids.count
-            return true
         }
     }
 
-    @MainActor private static var spacersMade: UInt32 = 0
     /// Spacers online now, from every session.
     @MainActor private(set) static var spacersUp = 0
 
     /// A small empty display that uses up the next unit number, for when a
     /// display we cannot recreate holds it. Returns once it is numbered.
-    /// Releasing it leaves the numbers given out meanwhile untouched.
+    /// Releasing it leaves the numbers given out meanwhile untouched. The
+    /// serials are few and reused, or macOS would remember an arrangement
+    /// for every spacer there ever was.
     @MainActor
-    static func makeSpacer() async -> VirtualDisplay? {
-        spacersMade &+= 1
+    private static func makeSpacer(serial: UInt32) async -> VirtualDisplay? {
         guard let spacer = VirtualDisplay(name: "OpenDisplay (temporary)", pointsWide: 640, pointsHigh: 480, scale: 1,
                                           descriptorMaxPixelsPerAxis: 640,
                                           sizeInMillimeters: CGSize(width: 160, height: 120),
-                                          serialNum: spacersMade, productID: 0x5350)   // "SP"
+                                          serialNum: serial, productID: 0x5350)   // "SP"
         else { return nil }
         spacersUp += 1
         for _ in 0..<40 where CGDisplayUnitNumber(spacer.displayID) == UInt32.max {
