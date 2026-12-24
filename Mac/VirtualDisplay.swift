@@ -24,7 +24,8 @@ final class VirtualDisplay {
     var pixelsHigh: Int { pointsHigh * scale }
 
     private var originRestore: OriginRestore
-    private let savedOrigin: CGPoint?
+    /// Where this display belongs: the restored spot, then the user's drags.
+    private var savedOrigin: CGPoint?
     private let onOriginChange: ((CGPoint, CGSize) -> Void)?
     /// Called once on the main thread when macOS keeps refusing a 2x target
     /// (or keeps dropping it from the mode list), with the refused size. The
@@ -307,6 +308,7 @@ final class VirtualDisplay {
     /// Arrangement restore + observation (#116): enforce the caller's
     /// device-keyed origin while macOS may still restore its own stale record
     /// for this identity, then report user drags. Policy in `OriginRestore`.
+    @MainActor
     private func manageOrigin() {
         let id = display.displayID
         let origin = CGDisplayBounds(id).origin
@@ -324,6 +326,9 @@ final class VirtualDisplay {
                 + "(\(Int(target.x)),\(Int(target.y))), settled "
                 + "(\(Int(settled.x)),\(Int(settled.y))) (result \(err.rawValue))")
         case .report(let moved):
+            // Pushed aside by a spacer, not dragged: it goes back afterwards.
+            guard DisplayUnits.spacersUp == 0 else { return }
+            savedOrigin = moved
             onOriginChange?(moved, CGSize(width: pointsWide, height: pointsHigh))
         }
     }
@@ -439,7 +444,26 @@ enum DisplayUnits {
         return (unit, other)
     }
 
+    /// Holds the only references to a round's spacers, so releasing them here
+    /// really takes them offline (a task's captured array would not).
+    @MainActor
+    final class Spacers {
+        var displays: [VirtualDisplay] = []
+
+        /// False when there were none.
+        func release() async -> Bool {
+            guard !displays.isEmpty else { return false }
+            let ids = displays.map(\.displayID)
+            displays.removeAll()
+            await DisplayUnits.waitUntilOffline(ids)
+            spacersUp -= ids.count
+            return true
+        }
+    }
+
     @MainActor private static var spacersMade: UInt32 = 0
+    /// Spacers online now, from every session.
+    @MainActor private(set) static var spacersUp = 0
 
     /// A small empty display that uses up the next unit number, for when a
     /// display we cannot recreate holds it. Returns once it is numbered.
@@ -452,6 +476,7 @@ enum DisplayUnits {
                                           sizeInMillimeters: CGSize(width: 160, height: 120),
                                           serialNum: spacersMade, productID: 0x5350)   // "SP"
         else { return nil }
+        spacersUp += 1
         for _ in 0..<40 where CGDisplayUnitNumber(spacer.displayID) == UInt32.max {
             try? await Task.sleep(for: .milliseconds(50))
         }

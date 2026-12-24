@@ -1178,6 +1178,9 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// clash-free unit number; capture recovery stays off until it is rebuilt.
     private var releasedForRenumbering = false
 
+    /// Set while a session is creating its display and settling its number.
+    @MainActor private static var numbering = false
+
     /// Create a display with `make`, keeping unit numbers unique (#391).
     ///
     /// macOS numbers displays by count, so a display created while a later
@@ -1197,25 +1200,30 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     @MainActor
     private func makeAvoidingUnitClash(_ make: @MainActor () -> VirtualDisplay?) async -> VirtualDisplay? {
         Self.live.add(self)
+        // One session at a time: a display created or released by another one
+        // in between changes the count, and with it the number a spacer
+        // lands on, which could then be a sibling's.
+        while Self.numbering {
+            if stopped || Task.isCancelled { return nil }
+            try? await Task.sleep(for: .milliseconds(50))
+        }
+        guard !stopped else { return nil }
+        Self.numbering = true
+        defer { Self.numbering = false }
         var current: VirtualDisplay? = make()
         var siblings: [MacSender] = []
-        var spacers: [VirtualDisplay] = []
+        let spacers = DisplayUnits.Spacers()
         // The siblings are rebuilt whatever happens to this session from
         // here: one stopped mid-renumber must not strand them displayless.
         // One at a time, in their old order, each after this display is up.
-        // A spacer also pushes the displays placed while it was up aside, so
-        // they go back to their saved spots once it is gone.
+        // A spacer also pushes displays aside, including another session's
+        // that came up meanwhile, so all go back to their saved spots after.
         defer {
-            if !siblings.isEmpty || !spacers.isEmpty {
-                Task { @MainActor [siblings, spacers, weak placed = current] in
-                    var spacers = spacers
+            if !siblings.isEmpty || !spacers.displays.isEmpty {
+                Task { @MainActor [siblings] in
                     for sibling in siblings { await sibling.rebuildDisplayAfterRenumbering() }
-                    guard !spacers.isEmpty else { return }
-                    let spacerIDs = spacers.map(\.displayID)
-                    spacers.removeAll()
-                    await DisplayUnits.waitUntilOffline(spacerIDs)
-                    placed?.reassertSavedOrigin()
-                    for sibling in siblings { sibling.virtualDisplay?.reassertSavedOrigin() }
+                    guard await spacers.release() else { return }
+                    for sender in Self.live.allObjects { sender.virtualDisplay?.reassertSavedOrigin() }
                 }
             }
         }
@@ -1238,7 +1246,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 Log.info("virtual display \(id) came up on unit \(clash.unit), already held by display "
                     + "\(clash.other), which is not ours — filling the number with a spacer (#533)")
                 await DisplayUnits.waitUntilOffline(released)
-                if let spacer = await DisplayUnits.makeSpacer() { spacers.append(spacer) }
+                if let spacer = await DisplayUnits.makeSpacer() { spacers.displays.append(spacer) }
             }
             guard !stopped else { return nil }
             current = make()
@@ -1307,7 +1315,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// free number. One session at a time: the others then see fresh numbers.
     @MainActor
     private func leaveTakenUnit(to other: CGDirectDisplayID) async {
-        guard !Self.leavingTakenUnit, !stopped, let id = virtualDisplay?.displayID,
+        guard !Self.leavingTakenUnit, !Self.numbering, !stopped, let id = virtualDisplay?.displayID,
               DisplayUnits.foreignHolder(of: id, in: DisplayUnits.online()) == other,
               unitMoves.allow() else { return }
         Self.leavingTakenUnit = true
