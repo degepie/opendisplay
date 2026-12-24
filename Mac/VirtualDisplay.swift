@@ -26,6 +26,8 @@ final class VirtualDisplay {
     private var originRestore: OriginRestore
     /// Where this display belongs: the restored spot, then the user's drags.
     private var savedOrigin: CGPoint?
+    /// The other displays and the main one, as of the last origin check.
+    private var surroundings: (others: Set<CGDirectDisplayID>, main: CGDirectDisplayID)?
     private let onOriginChange: ((CGPoint, CGSize) -> Void)?
     /// Called once on the main thread when macOS keeps refusing a 2x target
     /// (or keeps dropping it from the mode list), with the refused size. The
@@ -312,6 +314,14 @@ final class VirtualDisplay {
     private func manageOrigin() {
         let id = display.displayID
         let origin = CGDisplayBounds(id).origin
+        // Read after the origin: a display that leaves in between is then seen
+        // now, before the move it causes, and never one tick too late.
+        let others = Set(DisplayUnits.online().map(\.id)).subtracting([id])
+        let main = CGMainDisplayID()
+        if let before = surroundings, before.others != others {
+            originRestore.displaysChanged(origin: origin, saved: savedOrigin, sameMain: before.main == main)
+        }
+        surroundings = (others, main)
         switch originRestore.tick(origin: origin) {
         case .none:
             break

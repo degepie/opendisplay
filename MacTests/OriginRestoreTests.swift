@@ -94,4 +94,45 @@ final class OriginRestoreTests: XCTestCase {
         restore.settled(at: resized)
         XCTAssertEqual(restore.tick(origin: resized, now: t0 + 40), .none)
     }
+
+    /// An iPad (Sidecar) left, and macOS moved this display with it. The spot
+    /// used to be saved over the user's placement.
+    func testAMoveWithAnotherDisplayLeavingIsUndoneNotSaved() {
+        var restore = settledRestore()
+        let pushed = CGPoint(x: -5_120, y: 0)
+
+        restore.displaysChanged(origin: pushed, saved: saved, sameMain: true)
+        XCTAssertEqual(restore.tick(origin: pushed, now: t0 + 20), .apply(saved))
+        restore.settled(at: saved)
+        XCTAssertEqual(restore.tick(origin: saved, now: t0 + 22), .none)
+        // Afterwards the user can still drag it.
+        let dragged = CGPoint(x: -1_512, y: 32)
+        XCTAssertEqual(restore.tick(origin: dragged, now: t0 + 30), .report(dragged))
+    }
+
+    /// Origins are relative to the main display: with another one main, the
+    /// saved spot means something else, so macOS's placement stands, unsaved.
+    func testAMoveWithANewMainDisplayIsLeftAloneAndNotSaved() {
+        var restore = settledRestore()
+        let moved = CGPoint(x: 0, y: 0)
+
+        restore.displaysChanged(origin: moved, saved: saved, sameMain: false)
+        XCTAssertEqual(restore.tick(origin: moved, now: t0 + 20), .none)
+    }
+
+    /// First contact: the first origin is still reported.
+    func testAnotherDisplayJoiningDoesNotSwallowTheFirstOrigin() {
+        var restore = OriginRestore(target: nil)
+
+        restore.displaysChanged(origin: macDefault, saved: nil, sameMain: true)
+        XCTAssertEqual(restore.tick(origin: macDefault, now: t0), .report(macDefault))
+    }
+
+    /// Restored to `saved`, with the window closed.
+    private func settledRestore() -> OriginRestore {
+        var restore = OriginRestore(target: saved)
+        _ = restore.tick(origin: saved, now: t0)
+        _ = restore.tick(origin: saved, now: t0 + 10)
+        return restore
+    }
 }

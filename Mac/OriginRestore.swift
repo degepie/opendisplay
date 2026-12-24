@@ -41,6 +41,19 @@ struct OriginRestore {
         lastObserved = origin
     }
 
+    /// Another display joined or left, and macOS may have moved this one with
+    /// it: that is not a drag. Go back to `saved`, unless the main display is
+    /// another one now. Origins are measured from the main display, so `saved`
+    /// then means a different spot, and macOS's own placement is adopted.
+    mutating func displaysChanged(origin: CGPoint, saved: CGPoint?, sameMain: Bool) {
+        if sameMain, let saved {
+            rearm(at: saved)
+        } else if lastObserved != nil {
+            target = nil
+            lastObserved = origin
+        }
+    }
+
     mutating func tick(origin: CGPoint, now: Date = Date()) -> Action {
         if let target {
             let deadline = self.deadline ?? now.addingTimeInterval(Self.window)
