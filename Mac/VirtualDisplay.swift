@@ -321,7 +321,7 @@ final class VirtualDisplay {
         let origin = CGDisplayBounds(id).origin
         // Read after the origin: a display that leaves in between is then seen
         // now, before the move it causes, and never one tick too late.
-        let others = Set(DisplayUnits.online()).subtracting([id])
+        let others = Set(DisplayUnits.online().map(\.id)).subtracting([id])
         if let otherDisplays, otherDisplays != others { originRestore.displaysChanged() }
         otherDisplays = others
         switch originRestore.tick(origin: origin) {
@@ -457,17 +457,9 @@ enum DisplayUnits {
             unit = CGDisplayUnitNumber(id)
         }
         guard unit != UInt32.max else { return nil }
-        guard let other = online().first(where: { $0 != id && CGDisplayUnitNumber($0) == unit })
+        guard let other = online().first(where: { $0.id != id && $0.unit == unit })?.id
         else { return nil }
         return (unit, other)
-    }
-
-    static func online() -> [CGDirectDisplayID] {
-        var count: UInt32 = 0
-        CGGetOnlineDisplayList(0, nil, &count)
-        var list = [CGDirectDisplayID](repeating: 0, count: Int(count))
-        CGGetOnlineDisplayList(count, &list, &count)
-        return Array(list.prefix(Int(count)))
     }
 
     /// Holds the only references to a round's spacers, so releasing them here
