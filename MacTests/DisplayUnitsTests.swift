@@ -33,6 +33,16 @@ final class DisplayUnitsTests: XCTestCase {
         XCTAssertNil(DisplayUnits.foreignHolder(of: 99, in: [builtIn, ours]))
     }
 
+    func testPredictsWhenTheNextNumberIsForeign() {
+        let ours = Display(id: 30, unit: 3, vendor: DisplayUnits.ourVendor)
+        let spacer = Display(id: 32, unit: 4, vendor: DisplayUnits.ourVendor)
+
+        XCTAssertFalse(DisplayUnits.nextUnitIsForeign(in: [builtIn, sidecar]))
+        XCTAssertTrue(DisplayUnits.nextUnitIsForeign(in: [builtIn, sidecar, ours]))
+        XCTAssertFalse(DisplayUnits.nextUnitIsForeign(in: [builtIn, sidecar, ours, spacer]))
+        XCTAssertFalse(DisplayUnits.nextUnitIsForeign(in: [builtIn, ours, spacer]))
+    }
+
     func testMoveLimitStopsARecurringClashAndRecovers() {
         var limit = DisplayUnits.MoveLimit()
         let t0 = Date(timeIntervalSinceReferenceDate: 0)

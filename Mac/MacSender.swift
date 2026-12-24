@@ -1210,9 +1210,10 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         guard !stopped else { return nil }
         Self.numbering = true
         defer { Self.numbering = false }
-        var current: VirtualDisplay? = make()
         var siblings: [MacSender] = []
         let spacers = DisplayUnits.Spacers()
+        await spacers.fillForeignNumbers()
+        var current: VirtualDisplay? = stopped ? nil : make()
         // The siblings are rebuilt whatever happens to this session from
         // here: one stopped mid-renumber must not strand them displayless.
         // One at a time, in their old order, each after this display is up.
@@ -1248,6 +1249,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 await DisplayUnits.waitUntilOffline(released)
                 if let spacer = await DisplayUnits.makeSpacer() { spacers.displays.append(spacer) }
             }
+            await spacers.fillForeignNumbers()
             guard !stopped else { return nil }
             current = make()
         }
@@ -1322,9 +1324,15 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         defer { Self.leavingTakenUnit = false }
         Log.info("display \(other), which is not ours, took unit \(CGDisplayUnitNumber(id)) of virtual display \(id) "
             + "— rebuilding ours on a free one (#533)")
-        guard let released = await releaseDisplayForRenumbering() else { return }
-        await DisplayUnits.waitUntilOffline([released])
-        await rebuildDisplayAfterRenumbering()
+        // Later siblings go too, all at once: rebuilding them one clash at a
+        // time reconfigures the desktop over and over, and it stutters.
+        let moving = [self] + liveSiblings(fromUnit: CGDisplayUnitNumber(id)).map(\.sender)
+        var released: [CGDirectDisplayID] = []
+        for sender in moving {
+            if let displayID = await sender.releaseDisplayForRenumbering() { released.append(displayID) }
+        }
+        await DisplayUnits.waitUntilOffline(released)
+        for sender in moving { await sender.rebuildDisplayAfterRenumbering() }
     }
 
     /// The virtual display takes a moment to show up in shareable content.

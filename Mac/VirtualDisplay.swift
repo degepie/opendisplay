@@ -411,6 +411,14 @@ enum DisplayUnits {
         return displays.first { $0.id != id && $0.unit == unit && $0.vendor != ourVendor }?.id
     }
 
+    /// Whether the number macOS would give the next display, one more than
+    /// the count online, belongs to a display that is not ours. Only a
+    /// shortcut: what a display really got is still checked afterwards.
+    static func nextUnitIsForeign(in displays: [Numbered]) -> Bool {
+        let next = UInt32(displays.count) + 1
+        return displays.contains { $0.unit == next && $0.vendor != ourVendor }
+    }
+
     /// Bounds how often a session gives up its display for a new number, so
     /// a clash that keeps coming back cannot blink the screen forever.
     struct MoveLimit {
@@ -449,6 +457,16 @@ enum DisplayUnits {
     @MainActor
     final class Spacers {
         var displays: [VirtualDisplay] = []
+
+        /// Use up the coming numbers that displays which are not ours hold,
+        /// so the next display need not be created just to find out.
+        func fillForeignNumbers() async {
+            for _ in 0..<8 {
+                guard DisplayUnits.nextUnitIsForeign(in: DisplayUnits.online()),
+                      let spacer = await DisplayUnits.makeSpacer() else { return }
+                displays.append(spacer)
+            }
+        }
 
         /// False when there were none.
         func release() async -> Bool {
