@@ -1189,11 +1189,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     /// - One of our own displays: release it and every later sibling, take
     ///   the number, and let the siblings rebuild afterwards in their old
     ///   order. That also replaces the display the clash damaged.
-    /// - Anything else (a Sidecar iPad, a real monitor): it cannot be
-    ///   renumbered, so a spacer display takes the number instead and this
-    ///   display gets the next one (#533). Spacers stay until the siblings
-    ///   are back, or a sibling would land on this display's number and the
-    ///   two would renumber each other forever.
+    /// - A Sidecar iPad: it cannot be renumbered, so a spacer display takes
+    ///   the number instead and this display gets the next one (#533).
+    ///   Spacers stay until the siblings are back, or a sibling would land on
+    ///   this display's number and the two would renumber each other forever.
+    /// - Anything else: logged and left alone.
     ///
     /// This must hold the only reference to the display: a rebuild reuses
     /// the serial, which fails while the old object lives.
@@ -1212,7 +1212,7 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         defer { Self.numbering = false }
         var siblings: [MacSender] = []
         let spacers = DisplayUnits.Spacers()
-        await spacers.fillForeignNumbers()
+        await spacers.skipSidecarNumbers()
         var current: VirtualDisplay? = stopped ? nil : make()
         // The siblings are rebuilt whatever happens to this session from
         // here: one stopped mid-renumber must not strand them displayless.
@@ -1223,7 +1223,12 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
             if !siblings.isEmpty || !spacers.displays.isEmpty {
                 Task { @MainActor [siblings] in
                     for sibling in siblings { await sibling.rebuildDisplayAfterRenumbering() }
-                    guard await spacers.release() else { return }
+                    guard !spacers.displays.isEmpty else { return }
+                    // Under the same exclusion: this too changes the count.
+                    while Self.numbering { try? await Task.sleep(for: .milliseconds(50)) }
+                    Self.numbering = true
+                    await spacers.release()
+                    Self.numbering = false
                     for sender in Self.live.allObjects { sender.virtualDisplay?.reassertSavedOrigin() }
                 }
             }
@@ -1233,9 +1238,11 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
         for _ in 0..<8 {
             guard let id = current?.displayID, let clash = await DisplayUnits.clash(for: id) else { return current }
             let held = liveSiblings(fromUnit: clash.unit)
+            let isSibling = held.contains { $0.display == clash.other }
+            guard isSibling || CGDisplayVendorNumber(clash.other) == DisplayUnits.sidecarVendor else { break }
             current = nil
             var released = [id]
-            if held.contains(where: { $0.display == clash.other }) {
+            if isSibling {
                 Log.info("virtual display \(id) came up on unit \(clash.unit), already held by display \(clash.other) — "
                     + "renumbering \(held.count + 1) display(s) in creation order (#391)")
                 for (sibling, _) in held {
@@ -1245,16 +1252,19 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
                 await DisplayUnits.waitUntilOffline(released)
             } else {
                 Log.info("virtual display \(id) came up on unit \(clash.unit), already held by display "
-                    + "\(clash.other), which is not ours — filling the number with a spacer (#533)")
+                    + "\(clash.other) of Sidecar — filling the number with a spacer (#533)")
                 await DisplayUnits.waitUntilOffline(released)
-                if let spacer = await DisplayUnits.makeSpacer() { spacers.displays.append(spacer) }
+                guard await spacers.add() else {
+                    Log.info("no spacer display — keeping the shared unit \(clash.unit)")
+                    return stopped ? nil : make()
+                }
             }
-            await spacers.fillForeignNumbers()
+            await spacers.skipSidecarNumbers()
             guard !stopped else { return nil }
             current = make()
         }
         if let id = current?.displayID, let clash = await DisplayUnits.clash(for: id) {
-            Log.info("virtual display \(id) still shares unit \(clash.unit) with display \(clash.other) after renumbering")
+            Log.info("virtual display \(id) shares unit \(clash.unit) with display \(clash.other)")
         }
         return current
     }
@@ -1309,29 +1319,33 @@ final class MacSender: NSObject, SCStreamOutput, SCStreamDelegate {
     }
 
     @MainActor private static var leavingTakenUnit = false
-    @MainActor private var unitMoves = DisplayUnits.MoveLimit()
+    @MainActor private var unitMoves = DisplayUnits.MoveAttempts()
 
-    /// A display that is not ours (an iPad joining by Sidecar) came online on
-    /// this display's unit number, which happens whenever an earlier display
-    /// left a gap. It cannot be renumbered, so this display is rebuilt on a
-    /// free number. One session at a time: the others then see fresh numbers.
+    /// An iPad joined by Sidecar on this display's unit number, which happens
+    /// whenever an earlier display left a gap. It cannot be renumbered, so
+    /// this display is rebuilt on a free number. One session at a time: the
+    /// others then see fresh numbers. Not behind a locked screen, where
+    /// ScreenCaptureKit finds no displays; the next tick asks again.
     @MainActor
     private func leaveTakenUnit(to other: CGDirectDisplayID) async {
-        guard !Self.leavingTakenUnit, !Self.numbering, !stopped, let id = virtualDisplay?.displayID,
-              DisplayUnits.foreignHolder(of: id, in: DisplayUnits.online()) == other,
-              unitMoves.allow() else { return }
+        let online = DisplayUnits.online()
+        guard !Self.leavingTakenUnit, !Self.numbering, !stopped, consoleCanCapture,
+              let id = virtualDisplay?.displayID, DisplayUnits.sidecarHolder(of: id, in: online) == other,
+              unitMoves.allow(for: other, online: online.map(\.id)) else { return }
         Self.leavingTakenUnit = true
         defer { Self.leavingTakenUnit = false }
-        Log.info("display \(other), which is not ours, took unit \(CGDisplayUnitNumber(id)) of virtual display \(id) "
+        Log.info("Sidecar display \(other) took unit \(CGDisplayUnitNumber(id)) of virtual display \(id) "
             + "— rebuilding ours on a free one (#533)")
         // Later siblings go too, all at once: rebuilding them one clash at a
         // time reconfigures the desktop over and over, and it stutters.
         let moving = [self] + liveSiblings(fromUnit: CGDisplayUnitNumber(id)).map(\.sender)
         var released: [CGDirectDisplayID] = []
+        Self.numbering = true
         for sender in moving {
             if let displayID = await sender.releaseDisplayForRenumbering() { released.append(displayID) }
         }
         await DisplayUnits.waitUntilOffline(released)
+        Self.numbering = false   // each rebuild takes it
         for sender in moving { await sender.rebuildDisplayAfterRenumbering() }
     }
 
